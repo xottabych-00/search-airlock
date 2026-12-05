@@ -2,8 +2,6 @@ outbound:
   enabled: true
   fail_closed: true
 
-  language: en
-
   entities:
     EMAIL_ADDRESS:
       enabled: true
