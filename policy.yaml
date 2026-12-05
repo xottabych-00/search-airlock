@@ -1,0 +1,21 @@
+outbound:
+  enabled: true
+  fail_closed: true
+
+  language: en
+
+  entities:
+    EMAIL_ADDRESS:
+      enabled: true
+      min_score: 0.5
+      replacement: "[EMAIL_ADDRESS]"
+
+    PHONE_NUMBER:
+      enabled: true
+      min_score: 0.5
+      replacement: "[PHONE_NUMBER]"
+
+    IP_ADDRESS:
+      enabled: true
+      min_score: 0.5
+      replacement: "[IP_ADDRESS]"
