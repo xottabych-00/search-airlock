@@ -1,3 +1,8 @@
+"""mod_ai Airlock: outbound search sanitization (v0.3.3).
+
+Future policy extensions (not implemented): passwords, JWTs, API keys.
+"""
+
 import logging
 import re
 import time
@@ -83,7 +88,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="mod_ai Airlock",
-    version="0.3.2",
+    version="0.3.3",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -145,17 +150,17 @@ def validate_detections(items: object, text: str, policy: dict) -> list[dict]:
     return selected
 
 
-def has_meaningful_query(sanitized: str, policy: dict) -> bool:
-    probe = sanitized
+def prepare_search_query(sanitized: str, policy: dict) -> str:
+    query = sanitized
     replacements = sorted(
         {settings["replacement"] for settings in policy["entities"].values()},
         key=len,
         reverse=True,
     )
     for token in replacements:
-        probe = probe.replace(token, " ")
-    probe = PLACEHOLDER_RE.sub(" ", probe)
-    return any(char.isalnum() for char in probe)
+        query = query.replace(token, " ")
+    query = PLACEHOLDER_RE.sub(" ", query)
+    return " ".join(query.split())
 
 
 async def sanitize_query(client: httpx.AsyncClient, query: str, policy: dict) -> str:
@@ -208,13 +213,14 @@ async def search(payload: SearchRequest, request: Request):
     sanitized = await sanitize_query(
         request.app.state.presidio_client, payload.query, policy
     )
-    if not has_meaningful_query(sanitized, policy):
+    search_query = prepare_search_query(sanitized, policy)
+    if not any(char.isalnum() for char in search_query):
         return []
 
     started = time.monotonic()
     try:
         response = await request.app.state.searxng_client.get(
-            SEARXNG_URL, params={"q": sanitized, "format": "json"}
+            SEARXNG_URL, params={"q": search_query, "format": "json"}
         )
         response.raise_for_status()
         data = response.json()
