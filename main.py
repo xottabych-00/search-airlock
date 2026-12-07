@@ -1,10 +1,9 @@
-"""mod_ai Airlock: outbound search sanitization (v0.3.3).
+"""mod_ai Airlock: outbound search sanitization (v0.3.4).
 
 Future policy extensions (not implemented): passwords, JWTs, API keys.
 """
 
 import logging
-import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,7 +20,6 @@ ANALYZER_URL = "http://presidio-analyzer:3000/analyze"
 ANONYMIZER_URL = "http://presidio-anonymizer:3000/anonymize"
 POLICY_PATH = Path("/app/policy.yaml")
 LOG = logging.getLogger("airlock")
-PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z0-9_]*\]")
 
 
 def load_policy() -> dict:
@@ -45,23 +43,17 @@ def load_policy() -> dict:
         if settings.get("enabled") is not True:
             continue
         score = settings.get("min_score")
-        replacement = settings.get("replacement")
         if type(score) not in (int, float) or not 0 <= score <= 1:
             raise ValueError("Invalid entity score")
-        if not isinstance(replacement, str) or not replacement.strip():
-            raise ValueError("Invalid entity replacement")
-        active[name] = {
-            "min_score": float(score),
-            "replacement": replacement.strip(),
-        }
+        active[name] = {"min_score": float(score)}
     if not active:
         raise ValueError("All entities disabled")
     return {
         "entities": active,
         "min_score": min(s["min_score"] for s in active.values()),
         "anonymizers": {
-            name: {"type": "replace", "new_value": s["replacement"]}
-            for name, s in active.items()
+            name: {"type": "redact"}
+            for name in active
         },
     }
 
@@ -88,7 +80,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="mod_ai Airlock",
-    version="0.3.3",
+    version="0.3.4",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -150,19 +142,6 @@ def validate_detections(items: object, text: str, policy: dict) -> list[dict]:
     return selected
 
 
-def prepare_search_query(sanitized: str, policy: dict) -> str:
-    query = sanitized
-    replacements = sorted(
-        {settings["replacement"] for settings in policy["entities"].values()},
-        key=len,
-        reverse=True,
-    )
-    for token in replacements:
-        query = query.replace(token, " ")
-    query = PLACEHOLDER_RE.sub(" ", query)
-    return " ".join(query.split())
-
-
 async def sanitize_query(client: httpx.AsyncClient, query: str, policy: dict) -> str:
     started = time.monotonic()
     try:
@@ -199,8 +178,6 @@ async def sanitize_query(client: httpx.AsyncClient, query: str, policy: dict) ->
         if not isinstance(data, dict) or not isinstance(data.get("text"), str):
             raise ValueError("Invalid anonymizer response")
         sanitized = data["text"]
-        if not sanitized.strip():
-            raise ValueError("Empty anonymizer output")
         return sanitized
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         log_failure("presidio_anonymizer", exc, started)
@@ -213,7 +190,7 @@ async def search(payload: SearchRequest, request: Request):
     sanitized = await sanitize_query(
         request.app.state.presidio_client, payload.query, policy
     )
-    search_query = prepare_search_query(sanitized, policy)
+    search_query = " ".join(sanitized.split())
     if not any(char.isalnum() for char in search_query):
         return []
 
