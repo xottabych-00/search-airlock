@@ -1,9 +1,10 @@
-"""mod_ai Airlock: outbound search sanitization (v0.3.4).
+"""mod_ai Airlock: outbound PII and inbound search protection (v0.3.5).
 
 Future policy extensions (not implemented): passwords, JWTs, API keys.
 """
 
 import logging
+import math
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field, StringConstraints
 SEARXNG_URL = "http://searxng:8080/search"
 ANALYZER_URL = "http://presidio-analyzer:3000/analyze"
 ANONYMIZER_URL = "http://presidio-anonymizer:3000/anonymize"
+GUARD_URL = "http://injection-guard:8080/scan"
 POLICY_PATH = Path("/app/policy.yaml")
 LOG = logging.getLogger("airlock")
 
@@ -71,16 +73,22 @@ async def lifespan(app: FastAPI):
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         trust_env=False,
     )
+    app.state.guard_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(15.0, connect=2.0),
+        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        trust_env=False,
+    )
     try:
         yield
     finally:
         await app.state.presidio_client.aclose()
         await app.state.searxng_client.aclose()
+        await app.state.guard_client.aclose()
 
 
 app = FastAPI(
     title="mod_ai Airlock",
-    version="0.3.4",
+    version="0.3.5",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -159,10 +167,8 @@ async def sanitize_query(client: httpx.AsyncClient, query: str, policy: dict) ->
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         log_failure("presidio_analyzer", exc, started)
         raise HTTPException(503, "Outbound privacy protection unavailable") from exc
-
     if not detections:
         return query
-
     started = time.monotonic()
     try:
         response = await client.post(
@@ -184,6 +190,55 @@ async def sanitize_query(client: httpx.AsyncClient, query: str, policy: dict) ->
         raise HTTPException(503, "Outbound privacy protection unavailable") from exc
 
 
+async def filter_inbound_results(client: httpx.AsyncClient, results: list[dict]) -> list[dict]:
+    """Scan every returned title/snippet; reject incomplete or invalid verdicts."""
+    if not results:
+        return []
+    items = [
+        {"id": str(index), "text": result["title"] + "\n" + result["snippet"]}
+        for index, result in enumerate(results)
+    ]
+    # Guard rejects empty text; never pass an unscanned result downstream.
+    if any(not item["text"].strip() for item in items):
+        raise HTTPException(503, "Inbound protection unavailable")
+    started = time.monotonic()
+    try:
+        response = await client.post(GUARD_URL, json={"items": items})
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+            raise ValueError("Invalid guard response")
+        verdicts = body["results"]
+        if len(verdicts) != len(results):
+            raise ValueError("Incomplete guard response")
+        decisions = {}
+        expected_ids = {item["id"] for item in items}
+        for verdict in verdicts:
+            if not isinstance(verdict, dict):
+                raise ValueError("Invalid guard verdict")
+            item_id = verdict.get("id")
+            score = verdict.get("score")
+            chunks = verdict.get("chunks_scanned")
+            if (
+                type(item_id) is not str
+                or item_id not in expected_ids
+                or item_id in decisions
+                or verdict.get("verdict") not in ("SAFE", "INJECTION")
+                or type(score) not in (int, float)
+                or not math.isfinite(score)
+                or not 0 <= score <= 1
+                or type(chunks) is not int
+                or chunks < 1
+            ):
+                raise ValueError("Invalid guard verdict fields")
+            decisions[item_id] = verdict["verdict"]
+        return [result for index, result in enumerate(results)
+                if decisions[str(index)] == "SAFE"]
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        log_failure("injection_guard", exc, started)
+        raise HTTPException(503, "Inbound protection unavailable") from exc
+
+
 @app.post("/search")
 async def search(payload: SearchRequest, request: Request):
     policy = request.app.state.policy
@@ -193,7 +248,6 @@ async def search(payload: SearchRequest, request: Request):
     search_query = " ".join(sanitized.split())
     if not any(char.isalnum() for char in search_query):
         return []
-
     started = time.monotonic()
     try:
         response = await request.app.state.searxng_client.get(
@@ -206,7 +260,6 @@ async def search(payload: SearchRequest, request: Request):
     except (httpx.HTTPError, ValueError, TypeError) as exc:
         log_failure("searxng", exc, started)
         raise HTTPException(502, "Search backend unavailable") from exc
-
     results = []
     for item in data["results"]:
         if not isinstance(item, dict):
@@ -222,11 +275,15 @@ async def search(payload: SearchRequest, request: Request):
             continue
         title = item.get("title")
         snippet = item.get("content")
+        safe_title = (title if isinstance(title, str) else "")[:500]
+        safe_snippet = (snippet if isinstance(snippet, str) else "")[:2000]
+        if not (safe_title + safe_snippet).strip():
+            continue
         results.append({
             "link": link,
-            "title": (title if isinstance(title, str) else "")[:500],
-            "snippet": (snippet if isinstance(snippet, str) else "")[:2000],
+            "title": safe_title,
+            "snippet": safe_snippet,
         })
         if len(results) >= payload.count:
             break
-    return results
+    return await filter_inbound_results(request.app.state.guard_client, results)
