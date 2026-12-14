@@ -7,6 +7,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && test -s /usr/local/bin/uvicorn && python -m uvicorn --version
 
 COPY main.py .
+COPY https_fetcher.py .
+COPY text_extractor.py .
 
 USER 65532:65532
 
